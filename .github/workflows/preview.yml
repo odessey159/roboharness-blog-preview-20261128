@@ -1,0 +1,93 @@
+name: Six-hour blog preview
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        description: Draft release asset ID
+        required: true
+        type: string
+      digest:
+        description: SHA-256 of the single-file blog
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: blog-review
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: github-pages
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+      actions: write
+    steps:
+      - name: Fetch and verify the private staging asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ inputs.asset }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSET" =~ ^[0-9]+$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          mkdir live closed
+          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET" -H 'Accept: application/octet-stream' > live/index.html
+          echo "$DIGEST  live/index.html" | sha256sum -c -
+          echo '<!doctype html><meta charset="utf-8"><title>Preview ended</title><p>This preview has ended.</p>' > closed/404.html
+      - name: Prepare the withdrawal page
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: closed-preview
+          path: closed
+          retention-days: 2
+      - name: Package the blog
+        id: bundle
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: live-preview
+          path: live
+          retention-days: 1
+      - name: Publish the blog
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: live-preview
+      - name: Remove the staging copies
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ inputs.asset }}
+          ARTIFACT: ${{ steps.bundle.outputs.artifact_id }}
+        run: |
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+  lifetime:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: six-hour-window
+    timeout-minutes: 2
+    steps:
+      - run: echo "The GitHub environment wait timer has elapsed."
+  withdraw:
+    needs: lifetime
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Replace the live site with a 404 page
+        id: close
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: closed-preview
+      - name: Retry withdrawal after a failed deployment
+        if: steps.close.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: closed-preview
